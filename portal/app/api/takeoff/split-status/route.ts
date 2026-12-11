@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createServiceClient } from "@/lib/supabase/server";
 import { getOrCreateTenant, authTenantKey, authTenantName } from "@/lib/project-controls/server";
 import { reclaimStuckProcessingPages } from "@/lib/documents/reclaimStuck";
-import { finalizeDocumentsFromOcr } from "@/lib/documents/finalizeDocument";
+import { finalizeDocumentsFromOcr, loadFinalizePages } from "@/lib/documents/finalizeDocument";
 import { isTerminalFailure } from "@/lib/documents/status";
 
 export const runtime = "nodejs";
@@ -47,11 +47,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     console.error("[GET /api/takeoff/split-status] stuck page reclaim failed", err),
   );
 
-  const { data: pages, error: pagesErr } = await anyDb
-    .from("document_pages")
-    .select("page_number, status, takeoff_status, takeoff_error")
-    .eq("document_id", documentId).eq("tenant_id", tenantId)
-    .order("page_number", { ascending: true });
+  const { pages, error: pagesErr } = await loadFinalizePages(anyDb, tenantId, [documentId]);
   if (pagesErr) return NextResponse.json({ error: pagesErr.message }, { status: 500 });
 
   const rows = (pages ?? []) as Array<{
@@ -63,21 +59,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const total = rows.length;
   const done = rows.filter((p) => p.takeoff_status === "done").length;
   const errored = rows.filter((p) => p.takeoff_status === "error").length;
-  const settled = done + errored;
 
-  // Not split yet (page-split-worker hasn't inserted document_pages rows —
-  // still downloading/bursting the original PDF, or it failed before that).
-  if (total === 0) {
-    return NextResponse.json({
-      document_status: docRow.status,
-      page_count: docRow.page_count ?? null,
-      pages_total: 0,
-      pages_done: 0,
-      pages_error: 0,
-      finished: isTerminalFailure(docRow.status),
-      error: docRow.last_error ?? null,
-    });
-  }
 
   // Takeoff-only complete was a race with OCR. Shared finalize waits for both.
   await finalizeDocumentsFromOcr(anyDb, tenantId, [documentId]).catch((err) =>
@@ -95,8 +77,9 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
 
   // Once complete, hand back the actual extracted rows so the client can
   // populate the grid without a second round-trip.
+  const finished = ["complete", "ready", "done", "complete_with_errors"].includes(docRow.status) || isTerminalFailure(docRow.status);
   let items: unknown[] = [];
-  if (settled === total) {
+  if (finished) {
     const { data: takeoffItems } = await anyDb
       .from("takeoff_items")
       .select("*")
@@ -111,7 +94,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     pages_total: total,
     pages_done: done,
     pages_error: errored,
-    finished: settled === total,
+    finished,
     items,
     page_errors: rows.filter((p) => p.takeoff_status === "error").map((p) => ({ page_number: p.page_number, error: p.takeoff_error })),
   });
