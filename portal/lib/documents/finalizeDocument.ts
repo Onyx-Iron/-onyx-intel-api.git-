@@ -22,6 +22,36 @@ const TERMINAL_DOC = new Set([
 
 const TERMINAL_TAKEOFF = new Set(["done", "error", "skipped"]);
 
+export function splitStillInProgress(doc: { split_status?: string | null; page_count?: number | null; meta: unknown }): boolean {
+  if (["pending", "processing"].includes(doc.split_status ?? "")) return true;
+  if (["done", "error", "failed"].includes(doc.split_status ?? "")) return false;
+  const summary = (doc.meta as { processing_summary?: { pages_split_through?: number; pages_total?: number } } | null)?.processing_summary;
+  const through = summary?.pages_split_through;
+  const total = summary?.pages_total ?? doc.page_count;
+  return typeof through === "number" && Number.isFinite(through) &&
+    typeof total === "number" && Number.isFinite(total) && total > 0 && through < total;
+}
+
+export async function loadFinalizePages(db: AnyDb, tenantId: string, ids: string[]) {
+  const pages: Array<{ id: string; document_id: string; status: string | null; takeoff_status: string | null; page_number?: number | null; takeoff_error?: string | null }> = [];
+  // Keyset pagination avoids offset shifts and works with smaller server caps.
+  let cursor: string | undefined;
+  for (;;) {
+    let query = db.from("document_pages")
+      .select("id, document_id, status, takeoff_status, page_number, takeoff_error")
+      .eq("tenant_id", tenantId).in("document_id", ids)
+      .order("id", { ascending: true }).limit(1000);
+    if (cursor !== undefined) query = query.gt("id", cursor);
+    const { data, error } = await query;
+    if (error) return { pages: [], error };
+    if (!data?.length) return { pages, error: null };
+    const next = data[data.length - 1].id;
+    if (!next || next === cursor) return { pages: [], error: { message: "Page cursor did not advance" } };
+    pages.push(...data);
+    cursor = next;
+  }
+}
+
 export type FinalizeResult = {
   documentId: string;
   status: string;
@@ -42,7 +72,7 @@ export async function finalizeDocumentsFromOcr(
 ): Promise<FinalizeResult[]> {
   let docsQ = db
     .from("documents")
-    .select("id, status, page_count, meta")
+    .select("id, status, split_status, page_count, meta")
     .eq("tenant_id", tenantId)
     .in("status", ["split", "processing", "queued"]);
   if (projectId) {
@@ -59,11 +89,7 @@ export async function finalizeDocumentsFromOcr(
   if (!docs?.length) return [];
 
   const ids = (docs as Array<{ id: string }>).map((d) => d.id);
-  const { data: pages, error: pagesErr } = await db
-    .from("document_pages")
-    .select("document_id, status, takeoff_status, page_number")
-    .eq("tenant_id", tenantId)
-    .in("document_id", ids);
+  const { pages, error: pagesErr } = await loadFinalizePages(db, tenantId, ids);
   if (pagesErr) {
     console.error("[finalizeDocumentsFromOcr] list pages", pagesErr);
     return [];
@@ -103,10 +129,12 @@ export async function finalizeDocumentsFromOcr(
   const results: FinalizeResult[] = [];
   const now = new Date().toISOString();
 
-  for (const doc of docs as Array<{ id: string; status: string; page_count: number | null; meta: unknown }>) {
-    if (TERMINAL_DOC.has(String(doc.status))) continue;
-    const stats = byDoc.get(doc.id);
-    if (!stats || stats.total === 0) continue;
+  for (const doc of docs as Array<{ id: string; status: string; split_status?: string | null; page_count: number | null; meta: unknown }>) {
+    if (TERMINAL_DOC.has(String(doc.status)) || splitStillInProgress(doc)) continue;
+    // Explicit split failures belong to the splitter/retry workflow.
+    if (["error", "failed"].includes(doc.split_status ?? "")) continue;
+    const stats = byDoc.get(doc.id) ?? { total: 0, done: 0, errored: 0, takeoffInFlight: 0, takeoffError: 0, pageNumbers: [] };
+    if (stats.total === 0 && !(doc.split_status === "done" && (doc.page_count ?? 0) > 0)) continue;
     const settled = stats.done + stats.errored;
     if (settled !== stats.total) continue;
     // Don't terminalize parent while takeoff workers are still running —
@@ -129,7 +157,13 @@ export async function finalizeDocumentsFromOcr(
     const failedUploads = typeof prevSummary.failed_uploads === "number"
       ? prevSummary.failed_uploads
       : 0;
-    const missingPages = Math.max(0, expectedPages - stats.total, failedUploads);
+    const numberedMissing = stats.pageNumbers.length === stats.total
+      ? missingPageNumbers(expectedPages, stats.pageNumbers)
+      : [];
+    const uniqueValid = new Set(stats.pageNumbers.filter(n => Number.isInteger(n) && n >= 1 && n <= expectedPages)).size;
+    const missingPages = Math.max(0, expectedPages - stats.total,
+      stats.pageNumbers.length === stats.total ? expectedPages - uniqueValid : 0,
+      failedUploads);
     const effectiveErrors = stats.errored + missingPages + stats.takeoffError;
 
     const finalStatus = effectiveErrors >= expectedPages && stats.done === 0
@@ -138,9 +172,6 @@ export async function finalizeDocumentsFromOcr(
         ? "complete_with_errors"
         : "complete";
 
-    const numberedMissing = stats.pageNumbers.length > 0
-      ? missingPageNumbers(expectedPages, stats.pageNumbers)
-      : [];
     const errorParts: string[] = [];
     if (stats.errored > 0) errorParts.push(`${stats.errored} of ${stats.total} page(s) failed OCR`);
     if (stats.takeoffError > 0) errorParts.push(`${stats.takeoffError} page(s) failed takeoff`);
@@ -158,7 +189,7 @@ export async function finalizeDocumentsFromOcr(
         ? "partially_completed"
         : "error";
 
-    const { error: updErr } = await db.from("documents").update({
+    let update = db.from("documents").update({
       status: finalStatus,
       split_status: "done",
       ocr_status: ocrStatus,
@@ -184,12 +215,15 @@ export async function finalizeDocumentsFromOcr(
           ocr_finalized_at: now,
         },
       },
-    }).eq("id", doc.id).eq("tenant_id", tenantId);
+    }).eq("id", doc.id).eq("tenant_id", tenantId).eq("status", doc.status);
+    update = doc.split_status == null ? update.is("split_status", null) : update.eq("split_status", doc.split_status);
+    const { data: updated, error: updErr } = await update.select("id");
 
     if (updErr) {
       console.error("[finalizeDocumentsFromOcr] update", doc.id, updErr);
       continue;
     }
+    if (!updated?.length) continue;
     results.push({
       documentId: doc.id,
       status: finalStatus,
